@@ -71,6 +71,7 @@ def _occurrence_id(program_id: str, revision: int, puppy_id: str, age_days: int)
 def derive_puppy_care_occurrences(
     program: dict[str, Any],
     puppy: dict[str, Any],
+    *, date_from: date | None = None, date_to: date | None = None,
 ) -> list[dict[str, Any]]:
     """Derive deterministic occurrences for one puppy and care program.
 
@@ -101,8 +102,10 @@ def derive_puppy_care_occurrences(
         zone = ZoneInfo(program["timezone"])
         result_fields = list(program.get("result_fields") or [])
         occurrences: list[dict[str, Any]] = []
-        for offset in range((end - start).days + 1):
-            day = start + timedelta(days=offset)
+        first = max(start, date_from) if date_from is not None else start
+        last = min(end, date_to) if date_to is not None else end
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
             for clock in program["times_of_day"]:
                 hour, minute = (int(part) for part in clock.split(":"))
                 scheduled = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
@@ -141,7 +144,14 @@ def derive_puppy_care_occurrences(
     time_of_day = str(program.get("time_of_day") or "").strip() or None
 
     occurrences: list[dict[str, Any]] = []
+    birth_day = dt_util.as_local(birth_time).date()
     for age_days in care_program_age_days(program):
+        # Conservative day bounds preserve existing timezone and wall-time
+        # semantics; consumers still filter by their exact requested instants.
+        if date_from is not None and age_days < (date_from - birth_day).days - 1:
+            continue
+        if date_to is not None and age_days > (date_to - birth_day).days + 1:
+            continue
         scheduled = _scheduled_at(birth_time, age_days, time_of_day)
         occurrences.append({
             "id": _occurrence_id(program_id, revision, puppy_id, age_days),
@@ -171,6 +181,7 @@ def derive_puppy_care_occurrences(
 def derive_litter_care_occurrences(
     program: dict[str, Any],
     puppies: list[dict[str, Any]],
+    *, date_from: date | None = None, date_to: date | None = None,
 ) -> list[dict[str, Any]]:
     """Derive all occurrences for active puppies in one litter."""
     items: list[dict[str, Any]] = []
@@ -179,5 +190,5 @@ def derive_litter_care_occurrences(
             continue
         if program.get("schedule_type") == "course" and puppy.get("id") not in (program.get("target_puppy_ids") or []):
             continue
-        items.extend(derive_puppy_care_occurrences(program, puppy))
+        items.extend(derive_puppy_care_occurrences(program, puppy, date_from=date_from, date_to=date_to))
     return sorted(items, key=lambda item: (item["scheduled_at"], item["puppy_id"]))

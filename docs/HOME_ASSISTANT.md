@@ -273,12 +273,15 @@ open dossier follow-ups for the litter, its mother and active puppies,
 unfinished care-program moments for active puppies, and the **next open
 moment** of each enabled recurring reminder. Dossier follow-ups are all-day
 events; care-program moments and reminders use their scheduled time and a
-30-minute display duration. Completion removes a one-time reminder or moves a
+30-minute display duration (wall-clock duration at an autumn fold where HA
+would otherwise reject the end time). Completion removes a one-time reminder or moves a
 repeating reminder to its next due moment; postponement moves its current
 calendar event. The calendar does not predict later repetitions because their
 times can depend on completion. Disabled definitions and inactive litters or
 puppies are omitted. The calendar displays titles and puppy names but not
-notes, instructions or other historical dossier data.
+notes, instructions or other historical dossier data. Calendar state reads use
+cached events; schedule calculations run in the background after changes and
+on a 30-minute timer. Date-range queries remain independent of that state cache.
 
 ### Back up to a file
 

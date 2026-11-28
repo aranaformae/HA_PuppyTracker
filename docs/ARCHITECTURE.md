@@ -456,12 +456,33 @@ measurement storage.
 
 The read-only per-litter calendar derives open dossier follow-ups, unfinished
 care-program occurrences and the next open moment of each recurring reminder
-on demand. It does not copy scheduled items into a new store or expose
+from detached data snapshots. It does not copy scheduled items into a new store or expose
 historical notes as entity attributes. Reminder completion is projected from
 active owner-specific dossier records before calculating its effective due
 time, including a bound postponement; it does not create speculative future
 slots. The calendar refreshes after dashboard mutations and on a 30-minute
-timer. Date-range queries return only events overlapping the requested range.
+timer. Entity name/availability/device metadata and the next-event list are cached:
+Home Assistant's repeated property reads never copy dossier history or rederive
+care. At event boundaries the getter advances through the cached list. The current
+366-day outlook is refreshed asynchronously (including explicit
+`homeassistant.update_entity` requests); date-range queries use independent snapshots and never replace that entity cache.
+
+Snapshot capture participates in the existing cross-store mutation barrier and
+copies a litter once, plus its mother and schedule definitions. Owner histories
+are reused for follow-ups, care-result indexes and recurring completions. Only
+detached copies go to executor jobs; workers do not access live stores or HA
+entity APIs. Queries bound age/course occurrence generation conservatively by
+local dates, then enforce exact instant overlap and exclusive-end semantics.
+Timed calendar blocks normally use 30 elapsed minutes. When an autumn fold would
+make the local end clock precede the start (rejected by HA calendar validation),
+the display block ends 30 wall-clock minutes after its local start instead. This
+changes only the calendar display end, never the scheduled care/reminder instant.
+Signals arriving during a calculation request a coalesced rerun; stale results
+are not published. Refresh tasks use non-eager start so their tracked handle is
+assigned before they can finish. Entity removal cancels pending refresh
+publication and ignores dispatcher callbacks already queued before removal. Errors
+make the entity unavailable and are logged; a later signal/timer can retry.
+This follows the [Home Assistant entity-property guidance](https://contributors.home-assistant.io/core/entities/entity-class/#property-methods).
 
 Eight Home Assistant actions form the supported automation boundary:
 

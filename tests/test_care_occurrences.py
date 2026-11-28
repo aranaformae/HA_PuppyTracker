@@ -225,3 +225,44 @@ def test_missing_birth_time_is_rejected() -> None:
         assert str(err) == "puppy birth_time is required"
     else:
         raise AssertionError("Expected missing birth_time to fail")
+
+
+def test_requested_age_window_skips_unrelated_occurrence_construction(monkeypatch):
+    from datetime import date, datetime
+    from unittest.mock import Mock
+    import custom_components.puppy_tracker.care_occurrences as occurrences
+    puppy = _puppy("p1", "Nova", "2026-01-01T08:00:00+00:00")
+    program = normalize_care_program({"id": "long", "litter_id": "l1", "title": "Care", "schedule_type": "range", "start_age_days": 0, "end_age_days": 365, "interval_days": 1})
+    complete = derive_puppy_care_occurrences(program, puppy)
+    construct = Mock(wraps=occurrences._scheduled_at)
+    monkeypatch.setattr(occurrences, "_scheduled_at", construct)
+    start, end = date(2026, 4, 10), date(2026, 4, 12)
+    bounded = derive_puppy_care_occurrences(program, puppy, date_from=start, date_to=end)
+    in_window = lambda items: [item for item in items if start <= dt_util.as_local(datetime.fromisoformat(item["scheduled_at"])).date() <= end]
+    assert in_window(bounded) == in_window(complete)
+    assert 1 <= construct.call_count <= 5
+
+
+def test_bounded_calendar_projection_matches_full_schedules_across_dst_and_timezones(storage, install_litter, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from copy import deepcopy
+    import custom_components.puppy_tracker.calendar as calendar
+    from custom_components.puppy_tracker.runtime import PuppyTrackerRuntimeData
+    litter, puppy = install_litter(puppy_overrides={"birth_time": "2026-03-25T23:30:00+00:00"})
+    for zone_name in ("Europe/Amsterdam", "Pacific/Kiritimati", "America/Adak"):
+        zone = ZoneInfo(zone_name)
+        monkeypatch.setattr(dt_util, "as_local", lambda value: value.astimezone(zone))
+        programs = [
+            normalize_care_program({"id": "range", "litter_id": litter, "title": "Range", "schedule_type": "range", "start_age_days": 0, "end_age_days": 365, "time_of_day": "02:30"}),
+            normalize_care_program({"id": "course", "litter_id": litter, "title": "Course", "record_type": "medication", "schedule_type": "course", "target_puppy_ids": [puppy], "start_date": "2026-03-25", "end_date": "2026-04-05", "times_of_day": ["00:00", "09:00", "23:55"], "timezone": zone_name, "treatment_product": "Test"}),
+        ]
+        programs.append(normalize_care_program({**programs[-1], "id": "autumn-course", "start_date": "2026-10-21", "end_date": "2026-11-02"}))
+        runtime = PuppyTrackerRuntimeData(storage=storage, care_programs=SimpleNamespace(get_programs=lambda **kw: deepcopy(programs)))
+        for first in (datetime(2026, 3, 28, 23, 50, tzinfo=timezone.utc), datetime(2026, 10, 24, 23, 50, tzinfo=timezone.utc)):
+            end = first + timedelta(days=2)
+            normal = calendar.care_calendar_events(runtime, litter, first, end)
+            with monkeypatch.context() as patch:
+                patch.setattr(calendar, "derive_litter_care_occurrences", lambda program, puppies, **kw: derive_litter_care_occurrences(program, puppies))
+                full = calendar.care_calendar_events(runtime, litter, first, end)
+            assert [(item.uid, item.start, item.end) for item in normal] == [(item.uid, item.start, item.end) for item in full]

@@ -10,6 +10,15 @@ they have not been reconstructed as a complete historical changelog.
 
 ## [Unreleased]
 
+### Fixed
+
+- Avoid slow planned-care calendar state updates by caching entity properties,
+  deriving events from detached snapshots in an executor, coalescing refreshes
+  and limiting care occurrence generation to the queried date range. Reuse
+  owner histories and retain exclusive-end and reminder-completion behavior.
+- Keep calendar display end times valid across autumn DST folds without changing
+  the scheduled care/reminder instant.
+
 ## [0.42.0] - 2026-11-25
 
 ### Added

@@ -223,3 +223,145 @@ async def test_calendar_platform_adds_one_entity_per_litter_and_tracks_new_litte
     async_dispatcher_send(hass, SIGNAL_NEW_LITTER, "litter-2")
     async_dispatcher_send(hass, SIGNAL_NEW_LITTER, "litter-2")
     assert len(entities) == 2
+
+
+async def test_entity_properties_are_cached_and_advance_at_event_end(hass, storage, install_litter, monkeypatch):
+    from homeassistant.components.calendar import CalendarEvent
+    from unittest.mock import Mock
+    import custom_components.puppy_tracker.calendar as calendar
+    litter, _ = install_litter()
+    runtime = PuppyTrackerRuntimeData(storage=storage)
+    entity = LitterCareCalendar(SimpleNamespace(runtime_data=runtime), litter)
+    entity.hass = hass
+    entity.async_write_ha_state = Mock()
+    now = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(dt_util, "now", lambda: now)
+    await storage.async_add_record(litter, record_type="vaccination", data={"next_due_date": "2026-09-02"})
+    await entity.async_update()
+    assert entity.event is not None
+    assert not entity.should_poll
+    # Real HA reads name/availability/device/state attributes repeatedly. None
+    # of these reads may copy history or perform occurrence derivation.
+    monkeypatch.setattr(storage, "get_litter", Mock(side_effect=AssertionError("Uncached store read")))
+    monkeypatch.setattr(calendar, "care_calendar_events", Mock(side_effect=AssertionError("Uncached derivation")))
+    first = CalendarEvent(start=now, end=now.replace(hour=11), summary="First")
+    second = CalendarEvent(start=now.replace(hour=12), end=now.replace(hour=13), summary="Next")
+    entity._events = [first, second]
+    for _ in range(10):
+        assert entity.name == "Luna 2026 geplande zorg" and entity.available
+        assert entity.device_info["name"] == "Luna 2026"
+        assert entity.event == first
+        assert entity.state == "on"
+        assert entity.state_attributes["message"] == "First"
+    now = now.replace(hour=11)
+    assert entity.event == second and entity.state == "off"
+    now = now.replace(hour=13)
+    assert entity.event is None
+
+
+async def test_refresh_is_off_loop_coalesces_updates_and_never_publishes_stale_results(hass, storage, install_litter, monkeypatch):
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+    import custom_components.puppy_tracker.calendar as calendar
+    litter, puppy = install_litter()
+    program = normalize_care_program({"id": "ens", "litter_id": litter, "title": "ENS", "schedule_type": "once", "start_age_days": 3})
+    runtime = PuppyTrackerRuntimeData(storage=storage, care_programs=SimpleNamespace(get_programs=lambda **kw: deepcopy([program])))
+    entity = LitterCareCalendar(SimpleNamespace(runtime_data=runtime), litter)
+    entity.hass = hass
+    entity.async_write_ha_state = Mock()
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 8, 30, tzinfo=timezone.utc))
+    original = calendar._events_from_snapshot
+    entered = asyncio.Event()
+    release = threading.Event()
+    main_thread = threading.get_ident()
+    calls = []
+    def derive(*args):
+        assert threading.get_ident() != main_thread
+        if not calls:
+            calls.append(None)
+            hass.loop.call_soon_threadsafe(entered.set)
+            if not release.wait(timeout=5):
+                raise AssertionError("Test did not release worker")
+            result = original(*args)
+            calls[0] = len(result)
+            return result
+        result = original(*args)
+        calls.append(len(result))
+        return result
+    monkeypatch.setattr(calendar, "_events_from_snapshot", derive)
+    entity._refresh()
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        occurrence = derive_puppy_care_occurrences(program, storage.get_puppy(litter, puppy))[0]
+        await storage.async_add_record(litter, puppy_id=puppy, record_type="note", data={"care_occurrence_id": occurrence["id"], "care_status": "completed"})
+        for _ in range(10):
+            entity._refresh()
+    finally:
+        release.set()
+    await hass.async_block_till_done()
+    assert calls == [1, 0]
+    entity.async_write_ha_state.assert_called_once()
+    assert entity.event is None and entity._refresh_task is None
+    await storage.async_set_litter_active(litter, False)
+    entity._refresh()
+    await hass.async_block_till_done()
+    assert entity.event is None
+    del storage._data["litters"][litter]
+    entity._refresh()
+    await hass.async_block_till_done()
+    assert not entity.available
+
+
+async def test_calendar_reuses_one_litter_snapshot_for_all_histories(storage, install_litter, monkeypatch):
+    from unittest.mock import Mock
+    litter, puppy = install_litter()
+    reminder = normalize_reminder({"id": "once", "litter_id": litter, "owner_scope": "puppy", "owner_id": puppy, "title": "Care", "schedule_mode": "once", "start_at": "2026-08-30T08:00:00Z", "due_at": "2026-09-01T09:00:00Z"})
+    runtime = PuppyTrackerRuntimeData(storage=storage, recurring_reminders=SimpleNamespace(get_reminders=lambda **kw: [reminder]))
+    copied = Mock(wraps=storage.get_litter)
+    monkeypatch.setattr(storage, "get_litter", copied)
+    monkeypatch.setattr(storage, "get_records", Mock(side_effect=AssertionError("History was already copied")))
+    assert len(care_calendar_events(runtime, litter, *_window())) == 1
+    copied.assert_called_once_with(litter)
+
+
+async def test_unload_cancels_pending_refresh_without_late_state_writes(hass, storage, install_litter, monkeypatch):
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+    import custom_components.puppy_tracker.calendar as calendar
+    litter, _ = install_litter()
+    entity = LitterCareCalendar(SimpleNamespace(runtime_data=PuppyTrackerRuntimeData(storage=storage)), litter)
+    entity.hass = hass
+    entity.async_write_ha_state = Mock()
+    entered, release = asyncio.Event(), threading.Event()
+    def derive(*_args):
+        hass.loop.call_soon_threadsafe(entered.set)
+        if not release.wait(timeout=5):
+            raise AssertionError("Test did not release worker")
+        return []
+    monkeypatch.setattr(calendar, "_events_from_snapshot", derive)
+    entity._refresh()
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        task = entity._refresh_task
+        entity._cancel_refresh()
+    finally:
+        release.set()
+    await hass.async_block_till_done()
+    assert task.cancelled() and entity._refresh_task is None
+    entity._refresh()  # A dispatcher callback already queued before removal is harmless.
+    await hass.async_block_till_done()
+    assert entity._refresh_task is None
+    entity.async_write_ha_state.assert_not_called()
+
+
+async def test_date_range_queries_do_not_replace_the_entity_next_event_cache(hass, storage, install_litter):
+    from homeassistant.components.calendar import CalendarEvent
+    litter, _ = install_litter()
+    entity = LitterCareCalendar(SimpleNamespace(runtime_data=PuppyTrackerRuntimeData(storage=storage)), litter)
+    entity.hass = hass
+    event = CalendarEvent(start=dt_util.now(), end=dt_util.now().replace(year=dt_util.now().year + 1), summary="Cached next care")
+    entity._events = [event]
+    assert await entity.async_get_events(hass, *_window()) == []
+    assert entity.event == event
